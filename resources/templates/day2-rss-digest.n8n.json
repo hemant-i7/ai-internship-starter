@@ -1,0 +1,138 @@
+{
+  "name": "Day 2 — Tech News RSS → LLM → Slack Digest",
+  "description": "Fetches tech news RSS, categorises with LLM, sends to Slack. Import this into n8n: Workflows → Import from JSON",
+  "instructions": [
+    "1. Import this file into n8n: Workflows menu → Import → paste this JSON",
+    "2. Set up your Slack credential in n8n (Settings → Credentials)",
+    "3. Replace 'YOUR_SLACK_CHANNEL' with your channel name",
+    "4. Set up your OpenAI credential",
+    "5. Click 'Test workflow' to run manually, then activate the schedule"
+  ],
+  "nodes": [
+    {
+      "id": "schedule-trigger",
+      "name": "Daily Schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1,
+      "position": [250, 300],
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "hours", "hoursInterval": 24 }]
+        }
+      },
+      "note": "Runs every 24 hours. Change to 'minutesInterval: 1' for testing."
+    },
+    {
+      "id": "fetch-rss",
+      "name": "Fetch Tech News RSS",
+      "type": "n8n-nodes-base.rssFeedRead",
+      "typeVersion": 1,
+      "position": [450, 300],
+      "parameters": {
+        "url": "https://feeds.feedburner.com/TechCrunch",
+        "options": {}
+      },
+      "note": "Try also: https://hnrss.org/frontpage (Hacker News)"
+    },
+    {
+      "id": "limit-items",
+      "name": "Take Latest 10",
+      "type": "n8n-nodes-base.limit",
+      "typeVersion": 1,
+      "position": [650, 300],
+      "parameters": {
+        "maxItems": 10,
+        "keep": "firstItems"
+      },
+      "note": "Limit items to control LLM costs. 10 articles ≈ 2000 tokens ≈ $0.001"
+    },
+    {
+      "id": "categorise-llm",
+      "name": "Categorise with LLM",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1,
+      "position": [850, 300],
+      "parameters": {
+        "model": "gpt-4o-mini",
+        "messages": {
+          "values": [
+            {
+              "role": "system",
+              "content": "You are a tech news categoriser. Given a news article title and description, return a JSON object with:\n- category: one of [AI, Startups, Enterprise, Developer Tools, Policy, Other]\n- summary: one sentence summary\n- interesting: boolean (is this worth reading?)\n\nReturn ONLY the JSON object, nothing else."
+            },
+            {
+              "role": "user",
+              "content": "Title: {{ $json.title }}\n\nDescription: {{ $json.contentSnippet }}"
+            }
+          ]
+        }
+      },
+      "note": "EXERCISE: Add more categories. Try adding 'urgency: low|medium|high' to the schema."
+    },
+    {
+      "id": "parse-json",
+      "name": "Parse LLM JSON Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1050, 300],
+      "parameters": {
+        "jsCode": "// The LLM returns a JSON string — parse it into an object\nconst items = [];\n\nfor (const item of $input.all()) {\n  let parsed;\n  try {\n    // Strip markdown code fences if LLM added them (it sometimes does)\n    const raw = item.json.message.content\n      .replace(/```json/g, '')\n      .replace(/```/g, '')\n      .trim();\n    parsed = JSON.parse(raw);\n  } catch (e) {\n    // If parsing fails, skip this item and log it\n    console.log('Failed to parse:', item.json.message.content);\n    continue;\n  }\n  \n  items.push({\n    json: {\n      ...parsed,\n      title: item.json.title,\n      link: item.json.link,\n    }\n  });\n}\n\nreturn items;"
+      },
+      "note": "IMPORTANT: Always handle JSON parse failures. The LLM sometimes adds markdown around JSON."
+    },
+    {
+      "id": "filter-interesting",
+      "name": "Filter Interesting Only",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2,
+      "position": [1250, 300],
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.interesting }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true" }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "note": "Only send articles the LLM flagged as interesting. This reduces noise."
+    },
+    {
+      "id": "format-digest",
+      "name": "Format Digest Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1450, 300],
+      "parameters": {
+        "jsCode": "const articles = $input.all();\n\nif (articles.length === 0) {\n  return [{ json: { message: '📰 No interesting tech news today.' } }];\n}\n\nconst lines = articles.map(item => {\n  const { title, link, category, summary } = item.json;\n  return `• *[${category}]* <${link}|${title}>\\n  ${summary}`;\n});\n\nconst message = [\n  `*🤖 AI-Curated Tech Digest — ${new Date().toDateString()}*`,\n  `_${articles.length} interesting articles today_`,\n  '',\n  ...lines\n].join('\\n');\n\nreturn [{ json: { message } }];"
+      }
+    },
+    {
+      "id": "send-slack",
+      "name": "Send to Slack",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2,
+      "position": [1650, 300],
+      "parameters": {
+        "operation": "message",
+        "channel": "YOUR_SLACK_CHANNEL",
+        "text": "={{ $json.message }}",
+        "otherOptions": { "mrkdwn": true }
+      },
+      "note": "Replace YOUR_SLACK_CHANNEL with #general or your channel name.\nSet up Slack credentials in n8n Settings → Credentials."
+    }
+  ],
+  "connections": {
+    "Daily Schedule": { "main": [[{ "node": "Fetch Tech News RSS", "type": "main", "index": 0 }]] },
+    "Fetch Tech News RSS": { "main": [[{ "node": "Take Latest 10", "type": "main", "index": 0 }]] },
+    "Take Latest 10": { "main": [[{ "node": "Categorise with LLM", "type": "main", "index": 0 }]] },
+    "Categorise with LLM": { "main": [[{ "node": "Parse LLM JSON Output", "type": "main", "index": 0 }]] },
+    "Parse LLM JSON Output": { "main": [[{ "node": "Filter Interesting Only", "type": "main", "index": 0 }]] },
+    "Filter Interesting Only": { "main": [[{ "node": "Format Digest Message", "type": "main", "index": 0 }]] },
+    "Format Digest Message": { "main": [[{ "node": "Send to Slack", "type": "main", "index": 0 }]] }
+  }
+}
